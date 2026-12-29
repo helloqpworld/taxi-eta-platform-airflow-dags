@@ -1,278 +1,342 @@
-import os
-import json
-import logging
-import requests
-import boto3
-import psycopg2
-import pandas as pd
-from datetime import datetime, timedelta
-from airflow import DAG
-from airflow.operators.python import PythonOperator, BranchPythonOperator
-from airflow.operators.empty import EmptyOperator
-from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperator
-from airflow.models import Variable
-from evidently.report import Report
-from evidently.metric_preset import DataDriftPreset
-import mlflow
+"""Дрифт -> переобучение -> оценка -> canary -> промоушен @champion. Airflow 3.2.x."""
 
-# --- Конфигурация ---
-SCHEDULE_INTERVAL = '45 13 * * *'  # Ежедневно в 13:45
+import logging
+import math
+import time
+from datetime import datetime, timedelta, timezone
+
+import requests
+from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperator
+from airflow.providers.postgres.hooks.postgres import PostgresHook
+from airflow.providers.standard.operators.empty import EmptyOperator
+from airflow.sdk import BaseHook, PokeReturnValue, TriggerRule, dag, task, task_group
+from kubernetes import client, config
+from kubernetes.client import models as k8s
+from kubernetes.client.rest import ApiException
+from kubernetes.config.config_exception import ConfigException
+from mlflow.exceptions import MlflowException
+from mlflow.protos.databricks_pb2 import RESOURCE_DOES_NOT_EXIST
+from mlflow.tracking import MlflowClient
+
+task_log = logging.getLogger("airflow.task")
+
+DRY_RUN_PROMOTE = True  # True: canary гасится, @prod и рестарт прода пропускаются; TRUNCATE выполняется.
+MAX_ERROR_RATIO = 0.01
+MAX_P95_SECONDS = 0.50
+OBSERVATION_SECONDS = 4200
+TARGET_NS = "predict-service-ns"
+# Полный адрес instant-query API. Проверь реальное имя сервиса: kubectl -n monitoring get svc.
+PROM_URL = "http://prometheus-operated.monitoring.svc.cluster.local:9090/api/v1/query"
+CANARY_DEPLOY = "fastapi-predict-canary"
+PROD_DEPLOY = "fastapi-predict-deployment"
+
+CANARY_SEL = f'namespace="{TARGET_NS}",pod=~".*canary.*"'
+# or vector(0): без 5xx числитель пуст, и деление целиком вернуло бы пусто.
+# Пустой знаменатель (нет трафика) -> пустой результат -> None, а не "ноль ошибок".
+ERROR_QUERY = (
+    f'(sum(rate(http_requests_total{{{CANARY_SEL},status=~"5.."}}[5m])) or vector(0))'
+    f" / sum(rate(http_requests_total{{{CANARY_SEL}}}[5m]))"
+)
+LATENCY_QUERY = (
+    "histogram_quantile(0.95, sum(rate("
+    f"http_request_duration_seconds_bucket{{{CANARY_SEL}}}[5m])) by (le))"
+)
+
 DEFAULT_ARGS = {
-    'owner': 'mlops_team',
-    'depends_on_past': False,
-    'retries': 1,
-    'retry_delay': timedelta(minutes=5),
+    "owner": "mlops_team",
+    "depends_on_past": False,
+    "retries": 1,
+    "retry_delay": timedelta(minutes=5),
 }
 
-# Переменные окружения (лучше вынести в Airflow Connections/Variables)
-MLFLOW_TRACKING_URI = Variable.get("MLFLOW_TRACKING_URI", default_var="http://mlflow_server:5000")
-MINIO_ENDPOINT = Variable.get("MINIO_ENDPOINT", default_var="http://minio-enterprise:9000")
-MINIO_ACCESS_KEY = Variable.get("MINIO_ACCESS_KEY", default_var="minioadmin")
-MINIO_SECRET_KEY = Variable.get("MINIO_SECRET_KEY", default_var="minioadmin")
-MINIO_BUCKET = "ml-reports"
-TELEGRAM_BOT_TOKEN = Variable.get("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = Variable.get("TELEGRAM_CHAT_ID")
+COMMON_K8S_ARGS = {
+    "namespace": "airflow",
+    "env_from": [
+        k8s.V1EnvFromSource(secret_ref=k8s.V1SecretEnvSource(name="mlops-secrets")),
+        k8s.V1EnvFromSource(config_map_ref=k8s.V1ConfigMapEnvSource(name="mlops-config")),
+    ],
+    "image_pull_policy": "IfNotPresent",
+    "image_pull_secrets": [k8s.V1LocalObjectReference(name="gitlab-registry")],
+    "do_xcom_push": True,  # в новых провайдерах default False: без него рушится вся цепочка XCom
+    "startup_timeout_seconds": 300,
+}
 
-# Настройка MLflow
-mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
-mlflow.set_experiment("trip_duration_prediction")
+LIGHT_RESOURCES = k8s.V1ResourceRequirements(
+    requests={"cpu": "500m", "memory": "1Gi"},
+    limits={"cpu": "1000m", "memory": "2Gi"},
+)
+HEAVY_RESOURCES = k8s.V1ResourceRequirements(
+    requests={"cpu": "2000m", "memory": "4Gi"},
+    limits={"cpu": "4000m", "memory": "8Gi"},
+)
 
-def send_telegram_message(message: str):
-    """Отправка сообщения в Telegram."""
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "HTML"}
-    requests.post(url, json=payload)
 
-def detect_drift_and_save_report(**kwargs):
-    """Генерация отчета Evidently и сохранение его локально."""
-    # 1. Получаем новые данные (например, последние 1000 строк из Postgres)
-    # В реальном сценарии здесь можно брать данные из Feast Offline Store
-    conn_str = "postgresql://postgres:aeiin3439aoin@db-0.db-service.postgres-namespace.svc.cluster.local:5432/taxi_db"
-    query = "SELECT * FROM trip_statistics ORDER BY id DESC LIMIT 1000"
-    current_data = pd.read_sql(query, conn_str)
-    
-    # 2. Получаем референсные данные (например, из Feast или сохраненного эталона)
-    # reference_data = feast_service.get_historical_features(...)
-    # Для примера возьмем первые 1000 строк той же таблицы как "старые" данные
-    ref_query = "SELECT * FROM trip_statistics ORDER BY id ASC LIMIT 1000"
-    reference_data = pd.read_sql(ref_query, conn_str)
-
-    # 3. Запуск Evidently
-    report = Report(metrics=[DataDriftPreset()])
-    report.run(reference_data=reference_data, current_data=current_data)
-    
-    # 4. Анализ результата
-    report_dict = report.as_dict()
-    # Ищем долю дрейфующих колонок (зависит от версии Evidently, адаптируйте под вашу)
-    drift_share = 0.0
-    for metric in report_dict.get("metrics", []):
-        if "share" in metric.get("result", {}):
-            drift_share = metric["result"]["share"]
-            break
-            
-    drift_detected = drift_share >= 0.095  # Ваш порог
-    
-    # 5. Сохраняем отчет локально для последующей загрузки в S3
-    report_path = "/tmp/drift_report.html"
-    report.save_html(report_path)
-    
-    # Передаем результаты в XCom
-    kwargs['ti'].xcom_push(key='drift_detected', value=drift_detected)
-    kwargs['ti'].xcom_push(key='drift_share', value=drift_share)
-    kwargs['ti'].xcom_push(key='report_path', value=report_path)
-    
-    return drift_detected
-
-def branch_drift_logic(**kwargs):
-    ti = kwargs['ti']
-    if ti.xcom_pull(key='drift_detected', task_ids='detect_drift'):
-        return 'upload_report_to_s3'
-    else:
-        return 'send_telegram_no_drift'
-
-def upload_report_to_s3(**kwargs):
-    ti = kwargs['ti']
-    report_path = ti.xcom_pull(key='report_path', task_ids='detect_drift')
-    drift_share = ti.xcom_pull(key='drift_share', task_ids='detect_drift')
-    
-    # Инициализация S3 клиента (MinIO)
-    s3_client = boto3.client(
-        's3',
-        endpoint_url=MINIO_ENDPOINT,
-        aws_access_key_id=MINIO_ACCESS_KEY,
-        aws_secret_access_key=MINIO_SECRET_KEY
-    )
-    
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    s3_key = f"drift_reports/report_{timestamp}.html"
-    
-    with open(report_path, "rb") as f:
-        s3_client.upload_fileobj(f, MINIO_BUCKET, s3_key)
-        
-    ti.xcom_push(key='s3_report_url', value=f"{MINIO_ENDPOINT}/{MINIO_BUCKET}/{s3_key}")
-    logging.info(f"Отчет загружен в S3: {s3_key}")
-
-def evaluate_new_model(**kwargs):
-    """Сравнение метрик новой модели с текущей prod-моделью."""
-    ti = kwargs['ti']
-    # Эти значения должны быть записаны в XCom скриптом обучения в K8s Pod
-    new_model_rmse = float(ti.xcom_pull(key='new_model_rmse', task_ids='train_new_model'))
-    new_model_uri = ti.xcom_pull(key='new_model_uri', task_ids='train_new_model')
-    
-    # Получаем метрики текущей prod модели из MLflow
-    prod_model = mlflow.search_runs(
-        filter_string="tags.stage = 'prod'",
-        order_by=["start_time DESC"],
-        max_results=1
-    )
-    
-    if prod_model.empty:
-        logging.warning("Prod модель не найдена, считаем новую модель лучшей по умолчанию.")
-        is_better = True
-    else:
-        prod_rmse = float(prod_model.iloc[0]['metrics.rmse'])
-        logging.info(f"New RMSE: {new_model_rmse}, Prod RMSE: {prod_rmse}")
-        # Для RMSE: чем меньше, тем лучше
-        is_better = new_model_rmse < (prod_rmse * 0.95) # Новая модель должна быть минимум на 5% лучше
-        
-    ti.xcom_push(key='is_better', value=is_better)
-    ti.xcom_push(key='new_model_uri', value=new_model_uri)
-    return is_better
-
-def branch_evaluation_logic(**kwargs):
-    ti = kwargs['ti']
-    if ti.xcom_pull(key='is_better', task_ids='evaluate_new_model'):
-        return 'trigger_canary_release'
-    else:
-        return 'send_telegram_model_worse'
-
-def register_shadow_model(**kwargs):
-    """Регистрация модели как 'shadow', не трогая 'prod'."""
-    ti = kwargs['ti']
-    new_model_uri = ti.xcom_pull(key='new_model_uri', task_ids='evaluate_new_model')
-    
-    # В MLflow мы просто добавляем тег, но НЕ делаем mlflow.register_model с stage='Production'
-    # Или создаем новую версию в Registry со статусом 'Shadow'/'Staging'
-    logging.info(f"Регистрация модели {new_model_uri} как Shadow/Challenger. Prod остается нетронутым.")
-    # Здесь может быть логика MLflow Registry:
-    # client.transition_model_version_stage(name="trip_model", version=new_version, stage="Shadow")
-
-def clear_postgres_data(**kwargs):
-    """Очистка таблицы синтетических данных для нового цикла."""
-    conn_str = "postgresql://postgres:aeiin3439aoin@db-0.db-service.postgres-namespace.svc.cluster.local:5432/taxi_db"
-    conn = psycopg2.connect(conn_str)
+def send_telegram_alert(message: str, conn_id: str = "telegram_default") -> None:
+    """Best-effort: сбой Telegram не валит пайплайн. Токен — conn.password, chat_id — conn.host."""
     try:
-        with conn.cursor() as cur:
-            logging.warning("ОЧИСТКА ТАБЛИЦЫ trip_statistics. Это необратимо!")
-            cur.execute("TRUNCATE TABLE trip_statistics;")
-        conn.commit()
-        logging.info("Таблица успешно очищена.")
-    except Exception as e:
-        conn.rollback()
-        raise e
-    finally:
-        conn.close()
+        conn = BaseHook.get_connection(conn_id)
+        requests.post(
+            f"https://api.telegram.org/bot{conn.password}/sendMessage",
+            json={"chat_id": conn.host, "text": message, "parse_mode": "HTML"},
+            timeout=10,
+        ).raise_for_status()
+    except Exception:
+        task_log.exception("Telegram-алерт не отправлен")
 
-# --- Определение DAG ---
-with DAG(
-    dag_id='synthetic_data_drift_and_retrain',
+
+def notify_eval_result(header: str, eval_res: dict, drift_res: dict, train_res: dict) -> None:
+    eval_res, drift_res, train_res = eval_res or {}, drift_res or {}, train_res or {}
+    share = drift_res.get("share")
+    share_str = f"{share:.4f}" if isinstance(share, (int, float)) else "N/A"
+    prod, new = train_res.get("prod_model", {}), train_res.get("new_model", {})
+    message = (
+        f"{header}\n"
+        f"{eval_res.get('status', 'N/A')}.\n"
+        f"champion: {prod.get('name')} v{prod.get('version')} VS "
+        f"v{new.get('version')} {new.get('name')} :challenger\n"
+        f"Доля дрейфующих колонок: {share_str}.\n"
+        f"Список дрейфующих колонок: {drift_res.get('drift_columns', 'N/A')}.\n"
+        f"URL активен 5 дней.\n"
+        f"URL: {drift_res.get('s3_url', 'N/A')}"
+    )
+    send_telegram_alert(message)
+
+
+def _load_k8s_config() -> None:
+    try:
+        config.load_incluster_config()
+    except ConfigException:
+        config.load_kube_config()  # локальный запуск / kind
+
+
+def _get_apps_api() -> client.AppsV1Api:
+    _load_k8s_config()
+    return client.AppsV1Api()
+
+
+def _query_prom(query: str) -> float | None:
+    """None = нет данных (нет трафика/серий), а не "всё хорошо"."""
+    resp = requests.get(PROM_URL, params={"query": query}, timeout=10)
+    resp.raise_for_status()
+    result = resp.json().get("data", {}).get("result", [])
+    if not result:
+        return None
+    value = float(result[0]["value"][1])
+    return None if math.isnan(value) else value
+
+
+def _set_alias(model_name: str, alias: str, version: str) -> None:
+    # set_registered_model_alias — атомарный upsert, delete перед ним не нужен.
+    MlflowClient().set_registered_model_alias(model_name, alias, str(version))
+
+
+def _cleanup_canary(model_name: str) -> None:
+    _get_apps_api().patch_namespaced_deployment_scale(
+        name=CANARY_DEPLOY, namespace=TARGET_NS, body={"spec": {"replicas": 0}}
+    )
+    try:
+        MlflowClient().delete_registered_model_alias(model_name, "canary")
+    except MlflowException as exc:
+        if exc.error_code != RESOURCE_DOES_NOT_EXIST:
+            raise
+
+
+@dag(
+    dag_id="synthetic_data_drift_and_retrain",
     default_args=DEFAULT_ARGS,
-    schedule_interval=SCHEDULE_INTERVAL,
-    start_date=datetime(2026, 11, 1),
+    schedule="45 13 * * *",
+    start_date=datetime(2026, 11, 1, tzinfo=timezone.utc),
     catchup=False,
-    tags=['mlops', 'drift', 'retrain'],
-) as dag:
+    max_active_runs=1,  # два запуска не должны драться за один canary-деплоймент
+    tags=["mlops", "drift", "retrain"],
+)
+def synthetic_data_drift_and_retrain():
+    @task(task_id="get_ml_pipeline_image")
+    def get_ml_pipeline_image() -> str:
+        _load_k8s_config()
+        try:
+            cm = client.CoreV1Api().read_namespaced_config_map(
+                name="ml-pipeline-image", namespace="airflow"
+            )
+        except ApiException as exc:
+            raise RuntimeError(f"Ошибка чтения ConfigMap ml-pipeline-image: {exc}") from exc
+        image_uri = (cm.data or {}).get("ML_PIPELINE_IMAGE")
+        if not image_uri:
+            raise RuntimeError("Ключ ML_PIPELINE_IMAGE пуст или отсутствует в ConfigMap ml-pipeline-image")
+        return image_uri
 
-    start = EmptyOperator(task_id='start')
+    image_uri = get_ml_pipeline_image()
 
-    detect_drift = PythonOperator(
-        task_id='detect_drift',
-        python_callable=detect_drift_and_save_report,
-        provide_context=True,
-        # Если Evidently требует много памяти, лучше вынести это в KubernetesPodOperator
+    detect_drift = KubernetesPodOperator(
+        task_id="detect_drift",
+        name="drift-detector",
+        image=image_uri,
+        cmds=["python", "/scripts/detect_drift.py"],
+        container_resources=LIGHT_RESOURCES,
+        **COMMON_K8S_ARGS,
     )
 
-    branch_drift = BranchPythonOperator(
-        task_id='branch_drift',
-        python_callable=branch_drift_logic,
-        provide_context=True,
-    )
+    @task.branch(task_id="branch_drift")
+    def branch_drift(drift_res: dict | None) -> str:
+        if drift_res and drift_res.get("detected"):
+            return "train_new_model"
+        return "send_telegram_no_drift"
 
-    upload_report = PythonOperator(
-        task_id='upload_report_to_s3',
-        python_callable=upload_report_to_s3,
-        provide_context=True,
-    )
+    @task(task_id="send_telegram_no_drift")
+    def send_telegram_no_drift(drift_res: dict | None) -> None:
+        url = (drift_res or {}).get("s3_url", "N/A")
+        send_telegram_alert(
+            "Дрифта не обнаружено. Ждём следующего цикла.\n"
+            "URL активен 5 дней.\n"
+            f"URL: {url}"
+        )
 
-    # Обучение модели в изолированном K8s Pod
     train_model = KubernetesPodOperator(
-        task_id='train_new_model',
-        namespace='mlops-ns', # Замените на ваш namespace
-        image='169.58.244.233:5050/root/taska1/model-trainer:latest', # Ваш образ для обучения
-        cmds=['python', '/app/train.py'],
-        env_vars={
-            'MLFLOW_TRACKING_URI': MLFLOW_TRACKING_URI,
-            'FEAST_REDIS_HOST': 'feast-redis.mlops-ns.svc.cluster.local',
-        },
-        # Проброс секретов (пример)
-        # secrets=[Secret('env', 'DB_PASSWORD', 'trip-generator-db', 'DB_PASSWORD')],
-        is_delete_operator_pod=True,
-        do_xcom_push=True, # Важно: скрипт train.py должен печатать метрики в stdout или писать в файл, который Airflow прочитает, 
-                            # либо использовать Airflow XCom через Custom K8s Operator. 
-                            # Упрощенный вариант: скрипт пишет результат в MinIO, а следующий таск его читает.
-        # Для полноценного XCom в K8s лучше использовать Airflow 2.x KubernetesPodOperator с mount_xcom
+        task_id="train_new_model",
+        name="model-trainer",
+        image=image_uri,
+        cmds=["python", "/scripts/train_nw_mdl.py"],
+        container_resources=HEAVY_RESOURCES,
+        **COMMON_K8S_ARGS,
     )
 
-    evaluate = PythonOperator(
-        task_id='evaluate_new_model',
-        python_callable=evaluate_new_model,
-        provide_context=True,
+    evaluate_model = KubernetesPodOperator(
+        task_id="evaluate_model",
+        name="model-evaluator",
+        image=image_uri,
+        cmds=["python", "/scripts/evaluate_mdl.py"],
+        env_vars={"TRAIN_OUTPUT_JSON": "{{ ti.xcom_pull(task_ids='train_new_model') | tojson }}"},
+        container_resources=LIGHT_RESOURCES,
+        **COMMON_K8S_ARGS,
     )
 
-    branch_eval = BranchPythonOperator(
-        task_id='branch_evaluation',
-        python_callable=branch_evaluation_logic,
-        provide_context=True,
-    )
+    @task.branch(task_id="branch_eval")
+    def branch_eval(eval_res: dict | None, drift_res: dict, train_res: dict) -> str:
+        if eval_res and eval_res.get("is_better"):
+            notify_eval_result("Дрифт обнаружен.", eval_res, drift_res, train_res)
+            return "deploy_group.start_canary"
+        return "send_telegram_model_worse"
 
-    trigger_canary = PythonOperator(
-        task_id='trigger_canary_release',
-        python_callable=lambda: logging.info("Вызов внешнего API для запуска Canary Deployment (например, Argo Rollouts)"),
-        # В реальности здесь будет requests.post к вашему deployment-controller
-    )
+    @task(task_id="send_telegram_model_worse")
+    def send_telegram_model_worse(eval_res: dict | None, drift_res: dict, train_res: dict) -> None:
+        notify_eval_result("Дрифт есть, но prod модель лучше.", eval_res, drift_res, train_res)
 
-    register_shadow = PythonOperator(
-        task_id='register_shadow_model',
-        python_callable=register_shadow_model,
-        provide_context=True,
-    )
+    @task_group(group_id="deploy_group")
+    def deploy_pipeline(eval_res: dict, train_res: dict) -> None:
+        @task(task_id="start_canary")
+        def start_canary(eval_data: dict | None, train_data: dict | None) -> dict:
+            if not eval_data or not eval_data.get("is_better"):
+                raise ValueError("Модель не прошла оценку, деплой отменён.")
+            new_model = (train_data or {}).get("new_model") or {}
+            model_name, version = new_model.get("name"), new_model.get("version")
+            if not model_name or version is None:
+                raise ValueError("train_new_model не вернул new_model.name/version.")
+            version = str(version)
+            _set_alias(model_name, "canary", version)
+            _get_apps_api().patch_namespaced_deployment_scale(
+                name=CANARY_DEPLOY, namespace=TARGET_NS, body={"spec": {"replicas": 1}}
+            )
+            task_log.info("Canary запущен: %s v%s (1 реплика)", model_name, version)
+            send_telegram_alert(f"Запущен Canary для {model_name} v{version}.")
+            return {"model_name": model_name, "version": version, "start_ts": time.time()}
 
-    clear_data = PythonOperator(
-        task_id='clear_postgres_data',
-        python_callable=clear_postgres_data,
-        trigger_rule='all_success', # Выполнять только если все предыдущие шаги успешны
-    )
+        @task.sensor(
+            task_id="monitor_canary_metrics",
+            poke_interval=300,
+            timeout=OBSERVATION_SECONDS + 600,
+            mode="reschedule",
+            retries=0,  # ретрай после таймаута удвоил бы окно наблюдения и отложил бы откат
+        )
+        def monitor_canary_metrics(canary_info: dict) -> PokeReturnValue:
+            deadline_reached = time.time() - canary_info["start_ts"] >= OBSERVATION_SECONDS
+            try:
+                error_ratio = _query_prom(ERROR_QUERY)
+                p95_latency = _query_prom(LATENCY_QUERY)
+            except Exception as exc:
+                task_log.warning("Ошибка опроса Prometheus: %s", exc)
+                error_ratio = p95_latency = None
+            if error_ratio is not None and error_ratio > MAX_ERROR_RATIO:
+                return PokeReturnValue(
+                    is_done=True, xcom_value={"passed": False, "reason": f"5xx rate: {error_ratio:.2%}"}
+                )
+            if p95_latency is not None and p95_latency > MAX_P95_SECONDS:
+                return PokeReturnValue(
+                    is_done=True, xcom_value={"passed": False, "reason": f"p95 latency: {p95_latency:.3f}s"}
+                )
+            if deadline_reached:
+                if error_ratio is None or p95_latency is None:
+                    return PokeReturnValue(
+                        is_done=True,
+                        xcom_value={"passed": False, "reason": "К концу окна нет метрик canary (нет трафика или Prometheus недоступен)."},
+                    )
+                return PokeReturnValue(is_done=True, xcom_value={"passed": True, "reason": "ok"})
+            return PokeReturnValue(is_done=False)
 
-    # Ветки "Нет дрейфа" или "Модель хуже"
-    send_no_drift = PythonOperator(
-        task_id='send_telegram_no_drift',
-        python_callable=lambda: send_telegram_message("✅ Дрифта данных не обнаружено. Обучение не требуется."),
-    )
+        @task(task_id="finalize_canary", trigger_rule=TriggerRule.ALL_DONE_MIN_ONE_SUCCESS)
+        def finalize_canary(canary_info: dict | None, verdict: dict | None) -> None:
+            # Единая точка промоушена/отката. ALL_DONE_MIN_ONE_SUCCESS (проверено по исходнику 3.2.2):
+            # success+failed (таймаут сенсора) -> задача выполняется и откатывает canary;
+            # любой skipped upstream (день без дрифта) -> задача чисто skipped, без пустых прогонов.
+            if not canary_info:
+                task_log.warning("Canary-метаданных нет, чистить нечего.")
+                return
+            model_name, version = canary_info["model_name"], str(canary_info["version"])
+            passed = bool(verdict and verdict.get("passed"))
+            _cleanup_canary(model_name)
+            if not passed:
+                reason = verdict.get("reason", "unknown") if verdict else "сенсор не вернул вердикт (timeout/ошибка)"
+                send_telegram_alert(f"Откат Canary {model_name} v{version}: {reason}")
+                return
+            if DRY_RUN_PROMOTE:
+                task_log.info(
+                    "[DRY-RUN] Canary %s v%s погашен. @prod и рестарт %s пропущены.",
+                    model_name, version, PROD_DEPLOY,
+                )
+                send_telegram_alert(
+                    f"[DRY-RUN] {model_name} v{version} прошла Canary и погашена. Вывод в Prod отключён флагом."
+                )
+                return
+            _set_alias(model_name, "prod", version)
+            restarted_at = datetime.now(timezone.utc).isoformat()
+            _get_apps_api().patch_namespaced_deployment(
+                name=PROD_DEPLOY,
+                namespace=TARGET_NS,
+                body={"spec": {"template": {"metadata": {"annotations": {
+                    "kubectl.kubernetes.io/restartedAt": restarted_at
+                }}}}},
+            )
+            send_telegram_alert(f"{model_name} v{version} выведена в Prod (@prod).")
 
-    send_worse = PythonOperator(
-        task_id='send_telegram_model_worse',
-        python_callable=lambda: send_telegram_message("⚠️ Дрифт обнаружен, но новая модель не превзошла Prod по метрикам. Откат."),
-    )
+        @task(task_id="clear_postgres")
+        def clear_postgres(verdict: dict | None) -> None:
+            # Canary пройден -> цикл поиска дрифта начинается заново, TRUNCATE и в DRY-RUN тоже:
+            # флаг блокирует только смену модели, а не сброс статистики.
+            if not verdict or not verdict.get("passed"):
+                task_log.info("TRUNCATE пропущен: canary не пройден.")
+                return
+            hook = PostgresHook(
+                postgres_conn_id="postgres_main",
+                options="-c lock_timeout=5000 -c statement_timeout=15000",
+            )
+            hook.run("TRUNCATE TABLE trip_statistics;")  # run() сам коммитит и закрывает соединение
+            send_telegram_alert("Таблица trip_statistics очищена. Новый цикл начался.")
 
-    end = EmptyOperator(task_id='end', trigger_rule='none_failed_min_one_success')
+        canary_meta = start_canary(eval_res, train_res)
+        verdict = monitor_canary_metrics(canary_meta)
+        finalize_canary(canary_meta, verdict) >> clear_postgres(verdict)
 
-    # --- Оркестрация потоков ---
-    start >> detect_drift >> branch_drift
-    
-    # Ветка Дрифта
-    branch_drift >> upload_report >> train_model >> evaluate >> branch_eval
-    branch_eval >> trigger_canary >> register_shadow >> clear_data >> end
-    
-    # Ветки "Нет"
-    branch_drift >> send_no_drift >> end
-    branch_eval >> send_worse >> end
+    end = EmptyOperator(task_id="end", trigger_rule=TriggerRule.NONE_FAILED_MIN_ONE_SUCCESS)
+
+    drift_data, train_data, eval_data = detect_drift.output, train_model.output, evaluate_model.output
+    drift_decision = branch_drift(drift_data)
+    no_drift_task = send_telegram_no_drift(drift_data)
+    eval_decision = branch_eval(eval_data, drift_data, train_data)
+    worse_model_task = send_telegram_model_worse(eval_data, drift_data, train_data)
+    deploy_group = deploy_pipeline(eval_data, train_data)  # без return декоратор вернёт саму группу
+
+    drift_decision >> [no_drift_task, train_model]
+    train_model >> evaluate_model >> eval_decision >> [worse_model_task, deploy_group]
+    [no_drift_task, worse_model_task, deploy_group] >> end
+
+
+synthetic_data_drift_and_retrain()
