@@ -14,12 +14,10 @@ from kubernetes import client, config
 from kubernetes.client import models as k8s
 from kubernetes.client.rest import ApiException
 from kubernetes.config.config_exception import ConfigException
-from mlflow.exceptions import MlflowException
-from mlflow.protos.databricks_pb2 import RESOURCE_DOES_NOT_EXIST
-from mlflow.tracking import MlflowClient
 
 task_log = logging.getLogger("airflow.task")
 
+MLFLOW_TRACKING_URI = "http://169.58.244.233:5080"
 DRY_RUN_PROMOTE = True  # True: canary гасится, @prod и рестарт прода пропускаются; TRUNCATE выполняется.
 MAX_ERROR_RATIO = 0.01
 MAX_P95_SECONDS = 0.50
@@ -126,19 +124,27 @@ def _query_prom(query: str) -> float | None:
 
 
 def _set_alias(model_name: str, alias: str, version: str) -> None:
-    # set_registered_model_alias — атомарный upsert, delete перед ним не нужен.
-    MlflowClient().set_registered_model_alias(model_name, alias, str(version))
+    url = f"{MLFLOW_TRACKING_URI}/api/2.0/mlflow/registered-models/alias"
+    resp = requests.post(
+        url,
+        json={"name": model_name, "alias": alias, "version": str(version)},
+        timeout=10,
+    )
+    resp.raise_for_status()
 
 
 def _cleanup_canary(model_name: str) -> None:
     _get_apps_api().patch_namespaced_deployment_scale(
         name=CANARY_DEPLOY, namespace=TARGET_NS, body={"spec": {"replicas": 0}}
     )
-    try:
-        MlflowClient().delete_registered_model_alias(model_name, "canary")
-    except MlflowException as exc:
-        if exc.error_code != RESOURCE_DOES_NOT_EXIST:
-            raise
+    url = f"{MLFLOW_TRACKING_URI}/api/2.0/mlflow/registered-models/alias"
+    resp = requests.delete(
+        url,
+        json={"name": model_name, "alias": "canary"},
+        timeout=10,
+    )
+    if resp.status_code != 404:
+        resp.raise_for_status()
 
 
 @dag(
