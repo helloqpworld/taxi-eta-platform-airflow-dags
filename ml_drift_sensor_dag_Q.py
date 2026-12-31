@@ -32,12 +32,12 @@ CANARY_SEL = f'namespace="{TARGET_NS}",pod=~".*canary.*"'
 # or vector(0): без 5xx числитель пуст, и деление целиком вернуло бы пусто.
 # Пустой знаменатель (нет трафика) -> пустой результат -> None, а не "ноль ошибок".
 ERROR_QUERY = (
-    f'(sum(rate(http_requests_total{{{CANARY_SEL},status=~"5.."}}[5m])) or vector(0))'
-    f" / sum(rate(http_requests_total{{{CANARY_SEL}}}[5m]))"
+    f'(sum(rate(http_requests_total{{{CANARY_SEL},status=~"5.."}}[30m])) or vector(0))'
+    f" / sum(rate(http_requests_total{{{CANARY_SEL}}}[30m]))"
 )
 LATENCY_QUERY = (
     "histogram_quantile(0.95, sum(rate("
-    f"http_request_duration_seconds_bucket{{{CANARY_SEL}}}[5m])) by (le))"
+    f"http_request_duration_seconds_bucket{{{CANARY_SEL}}}[30m])) by (le))"
 )
 
 DEFAULT_ARGS = {
